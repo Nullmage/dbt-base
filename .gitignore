@@ -1,0 +1,14 @@
+# dbt
+target/
+dbt_packages/
+logs/
+.user.yml
+
+# Python / uv
+.venv/
+__pycache__/
+
+# Secrets
+.env
+*keyfile*.json
+dbt_internal_packages/

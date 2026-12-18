@@ -1,0 +1,54 @@
+# Install: uv run pre-commit install
+# Run on everything: uv run pre-commit run --all-files
+default_install_hook_types: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+      - id: mixed-line-ending
+        args: [--fix=lf]
+      - id: detect-private-key
+
+  - repo: https://github.com/astral-sh/uv-pre-commit
+    rev: 0.14.0
+    hooks:
+      - id: uv-lock
+
+  # dbt v2 has a built-in SQL linter and formatter (configured in .sqlfluff).
+  # All run offline: no warehouse connection or credentials needed.
+  # Order: autofix lint violations -> format layout -> check what is left.
+  - repo: local
+    hooks:
+      - id: dbt-lint-fix
+        name: dbt lint (autofix)
+        # `--fix` only reports what it fixed; remaining violations are caught by `dbt-lint` below.
+        entry: uv run --frozen dbt lint --fix --quiet
+        language: system
+        files: &sql_files ^(models|macros|tests|snapshots|analyses)/.*\.sql$
+        require_serial: true
+      - id: dbt-format
+        name: dbt format
+        # `dbt format` accepts a single path, so format the whole project.
+        # Already-formatted files are left untouched.
+        entry: uv run --frozen dbt format --quiet
+        language: system
+        files: *sql_files
+        pass_filenames: false
+        require_serial: true
+      - id: dbt-lint
+        name: dbt lint (check)
+        # Every remaining lint warning fails the commit. UnusedResourceConfigPath stays a
+        # warning so folder configs in dbt_project.yml don't block commits while a layer is empty.
+        entry: >-
+          uv run --frozen dbt lint --quiet
+          --warn-error-options '{"error": "all", "warn": ["UnusedResourceConfigPath"]}'
+        language: system
+        files: *sql_files
+        require_serial: true

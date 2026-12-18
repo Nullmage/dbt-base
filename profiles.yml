@@ -1,0 +1,25 @@
+# No secrets in here: everything comes from environment variables (see .env.example).
+# dbt picks up this file automatically because it sits in the project directory.
+dbt_base:
+  target: "{{ env_var('DBT_TARGET', 'dev') }}"
+  outputs:
+    dev:
+      type: bigquery
+      method: oauth  # uses `gcloud auth application-default login`
+      database: "{{ env_var('DBT_GCP_PROJECT', 'your-gcp-project') }}"
+      schema: "{{ env_var('DBT_DATASET', 'dbt_dev') }}"
+      location: "{{ env_var('DBT_LOCATION', 'EU') }}"
+      priority: interactive
+      job_execution_timeout_seconds: 300
+      job_retries: 1
+
+    prod:
+      type: bigquery
+      method: service-account
+      keyfile: "{{ env_var('DBT_KEYFILE', '') }}"
+      database: "{{ env_var('DBT_GCP_PROJECT', 'your-gcp-project') }}"
+      schema: "{{ env_var('DBT_DATASET', 'analytics') }}"
+      location: "{{ env_var('DBT_LOCATION', 'EU') }}"
+      priority: batch
+      job_execution_timeout_seconds: 900
+      job_retries: 1

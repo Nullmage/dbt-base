@@ -1,0 +1,27 @@
+name: dbt_base
+version: "1.0.0"
+profile: dbt_base
+require-dbt-version: [">=2.0.0", "<3.0.0"]
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - target
+  - dbt_packages
+
+models:
+  dbt_base:
+    staging:
+      +materialized: view
+    intermediate:
+      +materialized: ephemeral
+    marts:
+      +materialized: table
+      +persist_docs:
+        relation: true
+        columns: true
