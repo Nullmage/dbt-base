@@ -76,6 +76,10 @@ dbt v2 validates `dbt_project.yml` strictly. Until a layer contains at least one
 
   The only warning that doesn't block is `UnusedResourceConfigPath`, so empty layers don't stop commits.
 
+## CI
+
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs a `check` job on every PR and every push to `main`. The job runs `uv sync --locked`, `dbt deps`, all pre-commit hooks and `dbt parse`. `main` is protected and needs `check` to pass before a PR can merge. Dependabot opens weekly updates for uv, pre-commit and GitHub Actions.
+
 ## License and telemetry
 
 The `dbt` v2 package is free to use under the proprietary [dbt Product License Agreement](https://www.getdbt.com/dbt-product-license-agreement). `dbt-oss` is the Apache-2.0 build, without the linter and language server. The two can't be installed in the same environment.
