@@ -24,8 +24,9 @@ uv run dbt debug                          # check the BigQuery connection
 | `DBT_GCP_PROJECT` | GCP project (`database`) | `your-gcp-project` |
 | `DBT_DATASET` | Target dataset (`schema`) | `dbt_dev` (dev) / `analytics` (prod) |
 | `DBT_LOCATION` | BigQuery location | `EU` |
-| `DBT_TARGET` | Active target | `dev` |
-| `DBT_KEYFILE` | Service-account key (prod target only) | – |
+| `DBT_TARGET` | Active target | `dev` (`prod` in the Docker image) |
+
+Both targets use Application Default Credentials (`method: oauth`). Locally that means your `gcloud auth application-default login`. On Cloud Run it means the job's attached service account. No keyfiles are needed.
 
 On the first run against BigQuery, dbt downloads the BigQuery driver from the dbt Labs CDN and caches it locally.
 
@@ -76,9 +77,75 @@ dbt v2 validates `dbt_project.yml` strictly. Until a layer contains at least one
 
   The only warning that doesn't block is `UnusedResourceConfigPath`, so empty layers don't stop commits.
 
+## Docker image
+
+The [Dockerfile](Dockerfile) builds an image for running the project as a **Cloud Run Job**:
+
+- **Multi-stage build:** uv resolves the locked environment, and the runtime stage is `python:3.14-slim-trixie`. Both base images are pinned by digest and kept current by Dependabot.
+- **Non-root:** it runs as user `dbt` (uid 10001).
+- **Nothing downloaded at runtime:** the image already contains the dbt packages and the BigQuery ADBC driver, so it works without internet access. The other warehouse drivers are removed to keep the image at about 640 MB.
+- **Defaults:** `DBT_TARGET=prod` and telemetry off. `ENTRYPOINT ["dbt"]` with `CMD ["build"]`, so any dbt command can be passed as arguments.
+
+```sh
+docker build --platform linux/amd64 -t dbt-base .
+docker run --rm dbt-base parse
+```
+
+## Deploy to a Cloud Run Job
+
+One-time setup (replace `PROJECT`, `REGION` and the dataset):
+
+```sh
+gcloud services enable run.googleapis.com artifactregistry.googleapis.com cloudbuild.googleapis.com bigquery.googleapis.com
+gcloud artifacts repositories create dbt --repository-format=docker --location=REGION
+
+# Runtime identity for the job: BigQuery access only, no keys.
+gcloud iam service-accounts create dbt-runner
+SA=dbt-runner@PROJECT.iam.gserviceaccount.com
+gcloud projects add-iam-policy-binding PROJECT --member="serviceAccount:$SA" --role=roles/bigquery.jobUser
+gcloud projects add-iam-policy-binding PROJECT --member="serviceAccount:$SA" --role=roles/bigquery.dataEditor
+```
+
+Build and push the image, then create or update the job:
+
+```sh
+IMAGE=REGION-docker.pkg.dev/PROJECT/dbt/dbt-base:latest
+gcloud builds submit --tag "$IMAGE"          # or: docker build --platform linux/amd64 -t "$IMAGE" . && docker push "$IMAGE"
+
+gcloud run jobs deploy dbt-base \
+  --image "$IMAGE" \
+  --region REGION \
+  --service-account "$SA" \
+  --set-env-vars DBT_GCP_PROJECT=PROJECT,DBT_DATASET=analytics,DBT_LOCATION=EU \
+  --memory 2Gi --cpu 2 \
+  --task-timeout 1h \
+  --max-retries 0
+```
+
+Run it:
+
+```sh
+gcloud run jobs execute dbt-base --region REGION --wait                               # dbt build
+gcloud run jobs execute dbt-base --region REGION --args=build,--select,marts --wait   # any other command
+```
+
+To run it on a schedule, add a Cloud Scheduler trigger: in the console, open the job, go to **Triggers**, and add a scheduler trigger. It calls the job's `:run` endpoint with a service account that has `roles/run.invoker`.
+
+Notes:
+
+- `--max-retries 0` stops a failed `dbt build` from being retried blindly. dbt exits non-zero when any model or test fails, so the execution shows as failed.
+- `--task-timeout` is the safety net. If BigQuery can't be reached, dbt keeps retrying rather than exiting.
+- Grant `roles/bigquery.dataEditor` on specific datasets instead of the whole project if you want tighter access. Add `roles/bigquery.dataViewer` on the source datasets if they live in another project.
+- Authentication through the attached service account was checked locally, with no network and no credentials: dbt fails with "could not find default credentials", which shows it uses the standard ADC chain. It hasn't been run on a real Cloud Run Job yet, so the first `gcloud run jobs execute` is the end-to-end test.
+
 ## CI
 
-GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs a `check` job on every PR and every push to `main`. The job runs `uv sync --locked`, `dbt deps`, all pre-commit hooks and `dbt parse`. `main` is protected and needs `check` to pass before a PR can merge. Dependabot opens weekly updates for uv, pre-commit and GitHub Actions.
+GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on every PR and every push to `main`:
+
+- `check` runs `uv sync --locked`, `dbt deps`, all pre-commit hooks and `dbt parse`. `main` is protected and needs `check` to pass before a PR can merge.
+- `docker` builds the image for linux/amd64 and runs `dbt parse` inside it with networking turned off.
+
+Dependabot opens weekly updates for uv, pre-commit, GitHub Actions and the Docker base images.
 
 ## License and telemetry
 

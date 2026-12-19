@@ -15,8 +15,9 @@ dbt_base:
 
     prod:
       type: bigquery
-      method: service-account
-      keyfile: "{{ env_var('DBT_KEYFILE', '') }}"
+      # Application Default Credentials: on Cloud Run this is the job's attached
+      # service account (no keyfile); locally it is your gcloud ADC login.
+      method: oauth
       database: "{{ env_var('DBT_GCP_PROJECT', 'your-gcp-project') }}"
       schema: "{{ env_var('DBT_DATASET', 'analytics') }}"
       location: "{{ env_var('DBT_LOCATION', 'EU') }}"

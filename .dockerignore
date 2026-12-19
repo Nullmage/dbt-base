@@ -1,0 +1,11 @@
+.git
+.github
+.venv
+target
+dbt_packages
+logs
+.env
+*keyfile*.json
+**/__pycache__
+.pre-commit-config.yaml
+README.md
