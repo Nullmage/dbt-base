@@ -3,6 +3,7 @@
 # Image for running this dbt project as a GCP Cloud Run Job.
 # Build: docker build --platform linux/amd64 -t dbt-base .
 # Run:   docker run --rm -e DBT_GCP_PROJECT=... dbt-base build
+#        (arguments are passed to dbt; see scripts/entrypoint.sh)
 
 # ---- builder: resolve the locked environment with uv -------------------------
 FROM ghcr.io/astral-sh/uv:python3.14-trixie-slim@sha256:e77ac878fd4efce2e1def4c187ce5c96b81ad57ef7a744adb29e668650479e02 AS builder
@@ -40,6 +41,7 @@ COPY --chown=dbt:dbt seeds ./seeds
 COPY --chown=dbt:dbt snapshots ./snapshots
 COPY --chown=dbt:dbt tests ./tests
 COPY --chown=dbt:dbt analyses ./analyses
+COPY --chown=dbt:dbt --chmod=755 scripts ./scripts
 
 USER dbt
 
@@ -52,5 +54,7 @@ RUN dbt deps \
     && find "$HOME/.cache/com.getdbt/adbc" -name 'libadbc_driver_*.so' \
         ! -name 'libadbc_driver_bigquery-*' ! -name 'libadbc_driver_dbt-*' -delete
 
-ENTRYPOINT ["dbt"]
+# Runs dbt with the given arguments. After a successful plain `build` (no other arguments), it uploads
+# target/manifest.json to gs://$DBT_STATE_BUCKET when that variable is set (Slim CI state).
+ENTRYPOINT ["/app/scripts/entrypoint.sh"]
 CMD ["build"]

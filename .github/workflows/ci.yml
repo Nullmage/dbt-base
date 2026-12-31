@@ -38,6 +38,81 @@ jobs:
       - name: Parse project
         run: uv run dbt parse
 
+  # Builds only the models a PR changes (plus everything downstream of them) into a
+  # per-PR dataset. Unchanged parents are read from prod (--defer), using the
+  # manifest the prod Cloud Run Job publishes to gs://$DBT_STATE_BUCKET.
+  slim-ci:
+    # PRs from forks get no OIDC token, so they can't authenticate to GCP.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write  # Workload Identity Federation
+    concurrency:
+      group: slim-ci-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      DBT_ENGINE_SEND_ANONYMOUS_USAGE_STATS: "false"
+      DBT_TARGET: ci
+      DBT_DATASET: dbt_ci_pr_${{ github.event.pull_request.number }}
+      DBT_GCP_PROJECT: ${{ vars.DBT_GCP_PROJECT }}
+      DBT_LOCATION: ${{ vars.DBT_LOCATION }}
+      DBT_STATE_BUCKET: ${{ vars.DBT_STATE_BUCKET }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: true
+
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Install dbt packages
+        run: uv run dbt deps
+
+      # A missing manifest (prod has never run) falls back to a full build. Any other
+      # failure, such as no access to the bucket, fails the job.
+      - name: Download prod state
+        id: state
+        run: |
+          STATE_DIR="$RUNNER_TEMP/prod-state"
+          echo "STATE_DIR=$STATE_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$STATE_DIR"
+          if gcloud storage cp "gs://${DBT_STATE_BUCKET}/manifest.json" "$STATE_DIR/manifest.json"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          elif gcloud storage ls "gs://${DBT_STATE_BUCKET}" > /dev/null; then
+            echo "::warning::No manifest in gs://${DBT_STATE_BUCKET} yet: building the whole project."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Can't read gs://${DBT_STATE_BUCKET}. Check DBT_STATE_BUCKET and the CI service account's access."
+            exit 1
+          fi
+
+      # --favor-state (hidden from `dbt build --help`, but supported) always resolves refs to
+      # unselected models to prod. Without it, a table left in dbt_ci_pr_<N> by an earlier
+      # push of this PR would be used instead.
+      - name: Build changed models
+        env:
+          STATE_FOUND: ${{ steps.state.outputs.found }}
+        run: |
+          if [ "$STATE_FOUND" = true ]; then
+            uv run dbt build --select state:modified+ --defer --favor-state --state "$STATE_DIR"
+          else
+            uv run dbt build
+          fi
+
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 20

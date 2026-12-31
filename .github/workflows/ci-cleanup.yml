@@ -1,0 +1,45 @@
+name: CI cleanup
+
+# Drops the BigQuery datasets Slim CI built for a pull request once it is merged or closed:
+# dbt_ci_pr_<N> and the dbt_ci_pr_<N>_<custom schema> datasets next to it.
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  drop-datasets:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write  # Workload Identity Federation
+    # Same group as the slim-ci job: a build still running for this PR is cancelled first.
+    concurrency:
+      group: slim-ci-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      DBT_GCP_PROJECT: ${{ vars.DBT_GCP_PROJECT }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_CI_SERVICE_ACCOUNT }}
+
+      - name: Drop this PR's datasets
+        run: |
+          set -euo pipefail
+          datasets=$(bq ls --project_id="$DBT_GCP_PROJECT" --max_results=10000 --format=json \
+            | jq -r --arg re "^dbt_ci_pr_${PR_NUMBER}(_|$)" '.[]?.datasetReference.datasetId | select(test($re))')
+          if [ -z "$datasets" ]; then
+            echo "No datasets for PR #${PR_NUMBER}."
+            exit 0
+          fi
+          for ds in $datasets; do
+            echo "Dropping ${DBT_GCP_PROJECT}:${ds}"
+            bq rm --recursive --force --dataset "${DBT_GCP_PROJECT}:${ds}"
+          done
