@@ -13,6 +13,20 @@ dbt_base:
       job_execution_timeout_seconds: 300
       job_retries: 1
 
+    # Slim CI on pull requests: builds only changed models into dbt_ci_pr_<N>
+    # (DBT_DATASET is set by the workflow). Credentials come from Workload
+    # Identity Federation through google-github-actions/auth.
+    ci:
+      type: bigquery
+      method: oauth
+      database: "{{ env_var('DBT_GCP_PROJECT', 'your-gcp-project') }}"
+      schema: "{{ env_var('DBT_DATASET', 'dbt_ci') }}"
+      location: "{{ env_var('DBT_LOCATION', 'EU') }}"
+      priority: interactive
+      job_execution_timeout_seconds: 300
+      job_retries: 1
+      maximum_bytes_billed: 10000000000  # 10 GB per query: a runaway CI query fails instead of billing
+
     prod:
       type: bigquery
       # Application Default Credentials: on Cloud Run this is the job's attached

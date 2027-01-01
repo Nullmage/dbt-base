@@ -84,7 +84,8 @@ The [Dockerfile](Dockerfile) builds an image for running the project as a **Clou
 - **Multi-stage build:** uv resolves the locked environment, and the runtime stage is `python:3.14-slim-trixie`. Both base images are pinned by digest and kept current by Dependabot.
 - **Non-root:** it runs as user `dbt` (uid 10001).
 - **Nothing downloaded at runtime:** the image already contains the dbt packages and the BigQuery ADBC driver, so it works without internet access. The other warehouse drivers are removed to keep the image at about 640 MB.
-- **Defaults:** `DBT_TARGET=prod` and telemetry off. `ENTRYPOINT ["dbt"]` with `CMD ["build"]`, so any dbt command can be passed as arguments.
+- **Defaults:** `DBT_TARGET=prod` and telemetry off. The entrypoint ([scripts/entrypoint.sh](scripts/entrypoint.sh)) passes its arguments to `dbt` and `CMD` is `build`, so any dbt command can be passed as arguments.
+- **Publishes Slim CI state:** after a successful `build` with no other arguments, if `DBT_STATE_BUCKET` is set, the entrypoint uploads `target/manifest.json` to `gs://$DBT_STATE_BUCKET/manifest.json` ([scripts/upload_state.py](scripts/upload_state.py), standard library only). If the upload fails, the execution fails, so stale CI state gets noticed. Partial builds such as `build --select marts` don't publish, because the manifest always describes the whole project.
 
 ```sh
 docker build --platform linux/amd64 -t dbt-base .
@@ -104,6 +105,11 @@ gcloud iam service-accounts create dbt-runner
 SA=dbt-runner@PROJECT.iam.gserviceaccount.com
 gcloud projects add-iam-policy-binding PROJECT --member="serviceAccount:$SA" --role=roles/bigquery.jobUser
 gcloud projects add-iam-policy-binding PROJECT --member="serviceAccount:$SA" --role=roles/bigquery.dataEditor
+
+# Bucket for the prod manifest that Slim CI compares against (see CI below).
+gcloud storage buckets create gs://PROJECT-dbt-state --location=REGION --uniform-bucket-level-access
+gcloud storage buckets update gs://PROJECT-dbt-state --versioning
+gcloud storage buckets add-iam-policy-binding gs://PROJECT-dbt-state --member="serviceAccount:$SA" --role=roles/storage.objectUser
 ```
 
 Build and push the image, then create or update the job:
@@ -116,7 +122,7 @@ gcloud run jobs deploy dbt-base \
   --image "$IMAGE" \
   --region REGION \
   --service-account "$SA" \
-  --set-env-vars DBT_GCP_PROJECT=PROJECT,DBT_DATASET=analytics,DBT_LOCATION=EU \
+  --set-env-vars DBT_GCP_PROJECT=PROJECT,DBT_DATASET=analytics,DBT_LOCATION=EU,DBT_STATE_BUCKET=PROJECT-dbt-state \
   --memory 2Gi --cpu 2 \
   --task-timeout 1h \
   --max-retries 0
@@ -144,6 +150,52 @@ GitHub Actions ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on ev
 
 - `check` runs `uv sync --locked`, `dbt deps`, all pre-commit hooks and `dbt parse`. `main` is protected and needs `check` to pass before a PR can merge.
 - `docker` builds the image for linux/amd64 and runs `dbt parse` inside it with networking turned off.
+- `slim-ci` (pull requests only, after `check`) builds and tests **only the models the PR changed, plus everything downstream of them**, in BigQuery. See below.
+- [`ci-cleanup`](.github/workflows/ci-cleanup.yml) drops the PR's datasets when the PR is merged or closed.
+
+### Slim CI
+
+`slim-ci` downloads the prod manifest that the Cloud Run Job publishes to `gs://$DBT_STATE_BUCKET`, then runs:
+
+```sh
+dbt build --select state:modified+ --defer --favor-state --state <prod manifest>
+```
+
+- **Target `ci`:** models go to `dbt_ci_pr_<N>`, and custom schemas go to `dbt_ci_pr_<N>_<schema>` (via `generate_schema_name`). CI never writes to prod datasets. Every query is capped by `maximum_bytes_billed`.
+- **`--defer --favor-state`:** refs to models the PR didn't change read the prod tables, so only the changed models are built. `--favor-state` doesn't appear in `dbt build --help`, but it is supported. It makes refs resolve to prod even when an earlier push of the same PR left a table in the CI dataset.
+- **No manifest yet** (prod has never run): the job warns and builds the whole project. If the bucket can't be read at all, the job fails.
+- **Forks:** PRs from forks get no OIDC token, so `slim-ci` is skipped for them.
+- **Preview locally:** `dbt list -s state:modified+ --state <dir with manifest.json>` shows what CI would build. This works offline.
+
+One-time setup: a CI service account and keyless GitHub authentication through Workload Identity Federation. Replace `PROJECT`, `PROJECT_NUMBER` and `OWNER/REPO`:
+
+```sh
+gcloud services enable iamcredentials.googleapis.com sts.googleapis.com
+
+gcloud iam service-accounts create dbt-ci
+CI_SA=dbt-ci@PROJECT.iam.gserviceaccount.com
+gcloud projects add-iam-policy-binding PROJECT --member="serviceAccount:$CI_SA" --role=roles/bigquery.jobUser
+gcloud projects add-iam-policy-binding PROJECT --member="serviceAccount:$CI_SA" --role=roles/bigquery.dataEditor  # creates PR datasets, reads prod
+gcloud storage buckets add-iam-policy-binding gs://PROJECT-dbt-state --member="serviceAccount:$CI_SA" --role=roles/storage.objectViewer
+
+gcloud iam workload-identity-pools create github --location=global --display-name="GitHub Actions"
+gcloud iam workload-identity-pools providers create-oidc dbt-base \
+  --location=global --workload-identity-pool=github \
+  --issuer-uri=https://token.actions.githubusercontent.com \
+  --attribute-mapping=google.subject=assertion.sub,attribute.repository=assertion.repository \
+  --attribute-condition="assertion.repository == 'OWNER/REPO'"
+gcloud iam service-accounts add-iam-policy-binding "$CI_SA" --role=roles/iam.workloadIdentityUser \
+  --member="principalSet://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/github/attribute.repository/OWNER/REPO"
+
+# Repository variables (not secrets: none of these are credentials)
+gh variable set GCP_WIF_PROVIDER --body projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/github/providers/dbt-base
+gh variable set GCP_CI_SERVICE_ACCOUNT --body "$CI_SA"
+gh variable set DBT_GCP_PROJECT --body PROJECT
+gh variable set DBT_LOCATION --body EU
+gh variable set DBT_STATE_BUCKET --body PROJECT-dbt-state
+```
+
+For tighter access, grant `dbt-ci` `roles/bigquery.dataViewer` on the prod datasets only, and let it create datasets through `roles/bigquery.user` instead of project-wide `dataEditor`. `bigquery.user` makes it owner of the datasets it creates, which is enough for `ci-cleanup` to drop them.
 
 Dependabot opens weekly updates for uv, pre-commit, GitHub Actions and the Docker base images.
 
