@@ -19,7 +19,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # ---- runtime ------------------------------------------------------------------
 # Same Python build as the uv image above, so the venv's interpreter path resolves.
-FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS runtime
+FROM python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS runtime
 
 RUN groupadd --gid 10001 dbt \
     && useradd --uid 10001 --gid dbt --create-home --home-dir /home/dbt --shell /usr/sbin/nologin dbt
